@@ -32,7 +32,7 @@ jobs:
       - name: Download firmware from Google Drive
         run: |
           mkdir -p work
-          gdown --id "${{ github.event.inputs.gdrive_id }}" -O work/fw.zip
+          gdown "${{ github.event.inputs.gdrive_id }}" -O work/fw.zip
           ls -lh work/fw.zip
 
       - name: Stream-extract super.img and mount partitions
