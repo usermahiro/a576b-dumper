@@ -350,7 +350,24 @@ jobs:
             [[ -n "$FILE_ID" ]] || { echo "::error::could not parse file ID from $FIRMWARE_URL"; exit 1; }
             pip3 install --break-system-packages gdown || pip3 install gdown
             mkdir -p input
-            gdown "$FILE_ID" -O input/fw.zip
+            # Drive enforces a per-file download quota ("Too many users
+            # have viewed or downloaded this file recently") and shared
+            # datacenter runner IPs hit it easily. Retry with backoff --
+            # the quota window resetting mid-run is common. If every
+            # attempt fails, re-run later or use a copy of the file in
+            # your own Google Drive (fresh quota).
+            ok=0
+            for attempt in 1 2 3 4 5 6; do
+              echo "gdown attempt $attempt/6..."
+              if gdown "$FILE_ID" -O input/fw.zip; then ok=1; break; fi
+              rm -f input/fw.zip
+              case $attempt in
+                1) wait_s=30 ;; 2) wait_s=60 ;; 3) wait_s=120 ;;
+                4) wait_s=240 ;; 5) wait_s=480 ;; *) wait_s=0 ;;
+              esac
+              [[ $wait_s -gt 0 ]] && { echo "gdown failed (Drive quota?), retrying in ${wait_s}s..."; sleep $wait_s; }
+            done
+            [[ $ok -eq 1 ]] || { echo "::error::gdown failed after 6 attempts (Drive download quota for this file?). Wait a while and re-run, or make a copy of the file in your own Google Drive and use its link."; exit 1; }
             ls -lh input/fw.zip
             file input/fw.zip
             if head -c 15 input/fw.zip | grep -qiE 'doctype|html'; then
