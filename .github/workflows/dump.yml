@@ -446,7 +446,7 @@ jobs:
               echo "GDRIVE_COOKIES set: downloading as signed-in Google account."
               trap 'rm -f "$cookie_file"' EXIT
             else
-              echo "::warning::No GDRIVE_COOKIES secret: downloading anonymously. Large/shared Drive files usually fail here with 'Too many users have viewed or downloaded this file recently' -- see README 'Cara isi GDRIVE_COOKIES'."
+              echo "::warning::No GDRIVE_COOKIES secret: downloading anonymously. Large/shared Drive files usually fail here with 'Too many users have viewed or downloaded this file recently', and private (Restricted) files fail with 'Cannot retrieve the public link' -- set the file to 'Anyone with the link' or see README 'Cara isi GDRIVE_COOKIES'."
             fi
             ok=0
             for attempt in 1 2 3; do
@@ -458,12 +458,16 @@ jobs:
                 echo "::error::Drive quota untuk file ini (termasuk dengan cookies). Retry di run yang sama tidak menolong (window-nya sampai 24 jam). Fix: (1) pastikan GDRIVE_COOKIES valid/baru, atau (2) di browser kamu sendiri klik 'Make a copy' file ini ke Google Drive kamu lalu pakai link copy-an itu, atau (3) tunggu quota reset lalu re-run clean."
                 break
               fi
+              if grep -qi "Cannot retrieve the public link" "${RUNNER_TEMP:-/tmp}/gdown.log"; then
+                echo "::error::File Drive ini PRIVATE (permission Restricted), jadi gdown anonim tidak bisa download. Retry tidak akan menolong. Pilih salah satu: (A) Di Drive kamu ubah file copy-an ini: klik kanan > Share > Share > General access: 'Anyone with the link' (Viewer) > Done, lalu re-run; atau (B) pasang secret GDRIVE_COOKIES dari akun Google pemilik file ini (gh -R usermahiro/a576b-dumper secret set GDRIVE_COOKIES < cookies.txt, lihat README) lalu re-run clean."
+                break
+              fi
               case $attempt in
                 1) wait_s=30 ;; 2) wait_s=120 ;; *) wait_s=0 ;;
               esac
               [[ $wait_s -gt 0 ]] && { echo "gdown failed, retrying in ${wait_s}s..."; sleep $wait_s; }
             done
-            [[ $ok -eq 1 ]] || { echo "::error::gdown failed (see log above). If it says 'Too many users...' the file quota is exhausted for the anonymous/signed-in account used -- make your own Drive copy or wait, then re-run."; exit 1; }
+            [[ $ok -eq 1 ]] || { echo "::error::gdown failed (see log above). Causes: (1) 'Cannot retrieve the public link' = file is private -- set 'Anyone with the link' or install GDRIVE_COOKIES from the file owner's account; (2) 'Too many users...' = Drive quota exhausted -- make your own Drive copy or wait, then re-run clean."; exit 1; }
             # ponytail: warn only -- a 22GB fw cannot fit GitHub's 10GB
             # cache (dirty mode will re-download next run) and may fill
             # the runner disk during extraction.
