@@ -320,6 +320,11 @@ jobs:
           FIRMWARE_URL: ${{ inputs.firmware_url }}
           FW_CACHED: ${{ steps.probe.outputs.cached }}
           FW_CACHED_FILE: ${{ steps.probe.outputs.file }}
+          # Optional: Netscape-format Google cookies exported from a
+          # logged-in browser. With these, gdown downloads as your own
+          # Google account instead of anonymously from a shared runner
+          # IP (which is what trips Drive's per-file quota).
+          GDRIVE_COOKIES: ${{ secrets.GDRIVE_COOKIES }}
         run: |
           chmod +x dumper.sh
           # FW_CACHED_FILE is workspace-relative (dumprx/input/...), but
@@ -356,10 +361,19 @@ jobs:
             # the quota window resetting mid-run is common. If every
             # attempt fails, re-run later or use a copy of the file in
             # your own Google Drive (fresh quota).
+            cookie_args=()
+            if [[ -n "${GDRIVE_COOKIES:-}" ]]; then
+              cookie_file="${RUNNER_TEMP:-/tmp}/gdrive_cookies.txt"
+              printf '%s' "$GDRIVE_COOKIES" > "$cookie_file"
+              chmod 600 "$cookie_file"
+              cookie_args=(--cookies "$cookie_file")
+              echo "GDRIVE_COOKIES set: downloading as signed-in Google account."
+              trap 'rm -f "$cookie_file"' EXIT
+            fi
             ok=0
             for attempt in 1 2 3 4 5 6; do
               echo "gdown attempt $attempt/6..."
-              if gdown "$FILE_ID" -O input/fw.zip; then ok=1; break; fi
+              if gdown "${cookie_args[@]}" "$FILE_ID" -O input/fw.zip; then ok=1; break; fi
               rm -f input/fw.zip
               case $attempt in
                 1) wait_s=30 ;; 2) wait_s=60 ;; 3) wait_s=120 ;;
