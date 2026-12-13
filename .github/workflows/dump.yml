@@ -16,7 +16,7 @@ on:
         description: 'Firmware link (default: current A576B firmware)'
         type: string
         required: true
-        default: 'https://drive.google.com/file/d/1jWV7HeCyrGEmoafFTRP5tLe90bwh2zK9/view?usp=sharing'
+        default: 'https://drive.google.com/file/d/1QCmRmIYoetU5QGeh0bzkdQt-5-0b0C4o/view?usp=drive_link'
       cache_mode:
         description: 'dirty = reuse cached firmware download from previous run; clean = download fresh'
         type: choice

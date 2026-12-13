@@ -9,7 +9,7 @@ DumprX supports works.
 
 1. Go to **Actions → Dump Firmware (DumprX) → Run workflow**.
 2. `firmware_url`: paste the firmware link. Default is the current
-   firmware (`https://drive.google.com/file/d/1jWV7HeCyrGEmoafFTRP5tLe90bwh2zK9/view?usp=sharing` — the normal Drive page link with the ⋮ three-dot menu),
+   firmware (`https://drive.google.com/file/d/1QCmRmIYoetU5QGeh0bzkdQt-5-0b0C4o/view?usp=drive_link` — a Drive copy of the SM-S948B firmware, normal Drive page link with the ⋮ three-dot menu),
    so you can just run it as-is.
 3. `target`: `gitlab` (default) or `github`; `visibility`: `private`
    (default) or `public`.
