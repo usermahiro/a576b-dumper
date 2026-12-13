@@ -335,12 +335,17 @@ jobs:
             ls -lh "$cached_abs"
             file "$cached_abs"
             ./dumper.sh -l "$cached_abs"
-          elif [[ "${FIRMWARE_URL}" == *"drive.google.com"* ]]; then
+          elif [[ "${FIRMWARE_URL}" == *"drive.google.com"* || "${FIRMWARE_URL}" == *"drive.usercontent.google.com"* ]]; then
             # DumprX's bundled gdrive downloader (aria2c + old confirm
             # token) only fetches Drive's HTML interstitial page for
             # large files, which then fails with "No build*.prop found".
             # Download with gdown instead and hand dumper.sh the file.
-            FILE_ID=$(printf '%s' "${FIRMWARE_URL}" | sed -n 's|.*/file/d/\([^/]*\).*|\1|p')
+            # NB: drive.usercontent.google.com/download?id=... links do
+            # not contain "drive.google.com" as a substring host, so
+            # they must be matched explicitly and the ID taken from the
+            # id= query parameter rather than /file/d/<id>/.
+            FILE_ID=$(printf '%s' "${FIRMWARE_URL}" | sed -n 's/.*[?&]id=\([^&]*\).*/\1/p')
+            [[ -n "$FILE_ID" ]] || FILE_ID=$(printf '%s' "${FIRMWARE_URL}" | sed -n 's|.*/file/d/\([^/]*\).*|\1|p')
             [[ -n "$FILE_ID" ]] || FILE_ID=$(printf '%s' "${FIRMWARE_URL}" | sed -r 's/.*([0-9a-zA-Z_-]{33}).*/\1/')
             [[ -n "$FILE_ID" ]] || { echo "::error::could not parse file ID from $FIRMWARE_URL"; exit 1; }
             pip3 install --break-system-packages gdown || pip3 install gdown
@@ -371,6 +376,9 @@ jobs:
 
       - name: Save firmware cache
         if: ${{ steps.extract.outcome == 'success' && steps.probe.outputs.cached != 'true' }}
+        # Files >10GB (e.g. 23.5GB firmwares) cannot be cached; that
+        # must never fail the job.
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: dumprx/input
