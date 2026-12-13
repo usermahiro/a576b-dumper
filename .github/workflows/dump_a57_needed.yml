@@ -1,4 +1,4 @@
-name: Dump A576B Needed Files (DumprX-style)
+name: Dump A576B Full + Needed Files (DumprX-style)
 
 on:
   workflow_dispatch:
@@ -8,10 +8,16 @@ on:
         required: true
         default: '1lIPWCII97dKk2g4o0W2hc2qyrLIKxQPz'
 
+permissions:
+  contents: write
+
 jobs:
   dump:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
       - name: Free disk space on runner
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -25,11 +31,11 @@ jobs:
 
       - name: Download firmware from Google Drive
         run: |
-          mkdir -p work/out
+          mkdir -p work
           gdown --id "${{ github.event.inputs.gdrive_id }}" -O work/fw.zip
           ls -lh work/fw.zip
 
-      - name: Stream-extract super.img and mount system
+      - name: Stream-extract super.img and mount partitions
         run: |
           AP_FILE=$(unzip -Z1 work/fw.zip | grep '^AP_.*\.tar\.md5$' | head -n1)
           echo "Found AP: $AP_FILE"
@@ -38,8 +44,7 @@ jobs:
           simg2img work/super_sparse.img work/super_raw.img
           rm -f work/super_sparse.img
 
-          # Parse LP metadata to find system_a offset & size
-          python3 - << 'EOF' > work/sys_offset.env
+          python3 - << 'EOF' > work/parts.txt
           import struct
           f = open("work/super_raw.img", "rb")
           f.seek(12288)
@@ -53,25 +58,36 @@ jobs:
               pd = f.read(p_esz)
               name = pd[:36].split(b"\x00")[0].decode()
               attrs, first_ext, num_ext, grp = struct.unpack("<IIII", pd[36:52])
-              if name in ("system", "system_a") and num_ext > 0:
+              if num_ext > 0:
                   e0 = extents[first_ext]
-                  print(f"SYS_OFFSET={e0[2]*512}")
-                  print(f"SYS_SIZE={e0[0]*512}")
-                  break
+                  base = name.removesuffix("_a")
+                  print(f"{base} {e0[2]*512} {e0[0]*512}")
           EOF
-          cat work/sys_offset.env
-          source work/sys_offset.env
-          mkdir -p work/mnt
-          sudo mount -t erofs -o loop,ro,offset=$SYS_OFFSET,sizelimit=$SYS_SIZE work/super_raw.img work/mnt
+          cat work/parts.txt
 
-      - name: Collect files from NEEDED_FROM_A57.txt
+          mkdir -p work/dump
+          while read -r NAME OFF SIZE; do
+            mkdir -p "work/mnt_$NAME"
+            if sudo mount -t erofs -o loop,ro,offset=$OFF,sizelimit=$SIZE work/super_raw.img "work/mnt_$NAME" 2>/dev/null || \
+               sudo mount -t ext4 -o loop,ro,offset=$OFF,sizelimit=$SIZE work/super_raw.img "work/mnt_$NAME" 2>/dev/null; then
+              echo "Mounted $NAME"
+              mkdir -p "work/dump/$NAME"
+              sudo cp -a "work/mnt_$NAME/." "work/dump/$NAME/"
+              sudo umount "work/mnt_$NAME"
+            else
+              echo "Skipped $NAME (could not mount)"
+            fi
+          done < work/parts.txt
+          sudo chown -R "$(id -u):$(id -g)" work/dump
+          rm -f work/super_raw.img
+
+      - name: Pack NEEDED_FROM_A57.txt artifact
         run: |
-          SYS=work/mnt/system
+          SYS=work/dump/system/system
           DST=work/needed_a57
           mkdir -p "$DST/system/apex" "$DST/system/lib64" "$DST/system/priv-app" "$DST/system/app" \
                    "$DST/system/etc/permissions" "$DST/system/etc/sysconfig"
 
-          # 1. Bluetooth
           cp -a "$SYS/apex/com.android.bt.apex" "$DST/system/apex/" 2>/dev/null || true
           for lib in libbt-iopdb.so libbt-iopdb_mod.so libScalable_Encoder.so libvkmanager.so vendor.samsung.hardware.security.vaultkeeper-V1-ndk.so; do
             cp -a "$SYS/lib64/$lib" "$DST/system/lib64/" 2>/dev/null || true
@@ -79,13 +95,11 @@ jobs:
           cp -a "$SYS"/etc/permissions/*bluetooth* "$DST/system/etc/permissions/" 2>/dev/null || true
           cp -a "$SYS"/etc/sysconfig/*bluetooth* "$DST/system/etc/sysconfig/" 2>/dev/null || true
 
-          # 2. AOD & ClockPack
           cp -a "$SYS"/priv-app/ClockPack* "$DST/system/priv-app/" 2>/dev/null || true
           cp -a "$SYS"/priv-app/DynamicLockscreen* "$DST/system/priv-app/" 2>/dev/null || true
           cp -a "$SYS"/etc/permissions/*clockpack* "$DST/system/etc/permissions/" 2>/dev/null || true
           cp -a "$SYS"/etc/sysconfig/*clockpack* "$DST/system/etc/sysconfig/" 2>/dev/null || true
 
-          # 3. Depth Effect / Segmentation / LiveEffect / Wallpaper libs & APKs
           for pat in segmentation depth saliency matting liveeffect wallpaper snap eden; do
             find "$SYS/lib64" -maxdepth 1 -iname "*${pat}*" -exec cp -a {} "$DST/system/lib64/" \; 2>/dev/null || true
           done
@@ -94,14 +108,38 @@ jobs:
             find "$SYS/app" -maxdepth 1 -iname "*${pat}*" -exec cp -a {} "$DST/system/app/" \; 2>/dev/null || true
           done
 
-          sudo umount work/mnt
           cd "$DST"
           zip -r ../a576b_needed_files.zip .
           ls -lh ../a576b_needed_files.zip
 
-      - name: Upload Artifact
+      - name: Upload Needed Files Artifact
         uses: actions/upload-artifact@v4
         with:
           name: a576b_needed_files
           path: work/a576b_needed_files.zip
           retention-days: 7
+
+      - name: Push full dump to dump branch
+        run: |
+          cd work/dump
+          # GitHub rejects files > 100MB; record and remove them before commit
+          find . -type f -size +95M | tee SKIPPED_LARGE_FILES.txt
+          find . -type f -size +95M -delete
+          # Remove broken symlinks or .git dirs if any
+          find . -name ".git" -type d -exec rm -rf {} + 2>/dev/null || true
+
+          git init -b dump
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+
+          # Commit per partition to keep push chunks manageable
+          for dir in odm odm_dlkm system_dlkm vendor_dlkm system_ext vendor product system; do
+            if [ -d "$dir" ]; then
+              git add "$dir"
+              git commit -m "Dump $dir" || true
+            fi
+          done
+          git add SKIPPED_LARGE_FILES.txt
+          git commit -m "Add skipped large files list" || true
+          git push --force origin dump
