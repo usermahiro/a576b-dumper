@@ -309,6 +309,45 @@ jobs:
           find /tmp/out -type d -empty -delete
           df -h /tmp/out | tail -1
 
+      # DumprX discards the GitLab subgroup-create response (> /dev/null)
+      # and then fails with a generic "Could not find subgroup" (run
+      # 49125633392). Patch the pinned copy to surface the API response,
+      # match namespaces by path as well as name, page through all
+      # subgroups/projects, and lowercase the group path.
+      - name: Patch DumprX GitLab subgroup handling
+        working-directory: dumprx
+        run: |
+          if [[ "${{ inputs.target }}" != "gitlab" ]]; then
+            echo "Target is not gitlab, nothing to patch."
+            exit 0
+          fi
+          python3 - <<'PYEOF'
+          import pathlib, sys
+          p = pathlib.Path("dumper.sh")
+          src = p.read_text()
+          reps = [
+              ('GIT_ORG="${GITLAB_GROUP:-$(git config --get user.name)}"',
+               'GIT_ORG="${GITLAB_GROUP:-$(git config --get user.name)}"\n\tGIT_ORG=$(printf \'%s\' "$GIT_ORG" | tr \'[:upper:]\' \'[:lower:]\')'),
+              ('"${GITLAB_HOST}/api/v4/groups/" > /dev/null',
+               '"${GITLAB_HOST}/api/v4/groups/" > /tmp/gitlab_subgroup_create.json; echo "GitLab subgroup create response:"; cat /tmp/gitlab_subgroup_create.json'),
+              ('select(.name == $n)',
+               'select(.name == $n or .path == ($n | ascii_downcase))'),
+              ('"${GITLAB_HOST}/api/v4/groups/${GIT_ORG}/subgroups"',
+               '"${GITLAB_HOST}/api/v4/groups/${GIT_ORG}/subgroups?per_page=100"'),
+              ('"${GITLAB_HOST}/api/v4/groups/${SUBGRP_ID}/projects"',
+               '"${GITLAB_HOST}/api/v4/groups/${SUBGRP_ID}/projects?per_page=100"'),
+              ('printf "Error: Could not find subgroup for manufacturer \'%s\'\\n" "${manufacturer}"',
+               'printf "Error: Could not find subgroup for manufacturer \'%s\' (see GitLab subgroup create response above; token user needs Maintainer+ in group \'%s\')\\n" "${manufacturer}" "${GIT_ORG}"'),
+          ]
+          for old, new in reps:
+              if src.count(old) != 1:
+                  sys.exit(f"patch anchor not found exactly once ({src.count(old)}x): {old[:80]!r}")
+              src = src.replace(old, new)
+          p.write_text(src)
+          print("Patched dumper.sh GitLab subgroup handling OK")
+          PYEOF
+          bash -n dumper.sh
+
       - name: Push firmware
         working-directory: dumprx
         env:
