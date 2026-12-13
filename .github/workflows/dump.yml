@@ -1,0 +1,277 @@
+name: Dump Firmware (DumprX)
+
+# Pure dumper: paste any supported firmware link, dump it with DumprX
+# (https://github.com/ramabondanp/DumprX, pinned below) and push the
+# result to GitLab (default) or GitHub. No device-specific extraction,
+# no needed-files packing.
+#
+# The default link is the current A576B firmware on Google Drive;
+# replace it with any other firmware link/filehost URL to dump that
+# instead (mega.nz | mediafire | gdrive | onedrive | androidfilehost |
+# direct download link).
+on:
+  workflow_dispatch:
+    inputs:
+      firmware_url:
+        description: 'Firmware link (default: current A576B firmware)'
+        type: string
+        required: true
+        default: 'https://drive.google.com/file/d/1lIPWCII97dKk2g4o0W2hc2qyrLIKxQPz/view?usp=sharing'
+      target:
+        description: 'Where to push the dump'
+        type: choice
+        required: true
+        default: 'gitlab'
+        options:
+          - gitlab
+          - github
+      visibility:
+        description: 'Repository visibility (GitLab or GitHub)'
+        type: choice
+        required: true
+        default: 'private'
+        options:
+          - private
+          - public
+      free_disk:
+        description: 'Free disk space before extracting (auto = only when free space is low)'
+        type: choice
+        required: true
+        default: 'auto'
+        options:
+          - auto
+          - always
+          - never
+
+jobs:
+  dump:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      # Keep the output path stable for the prune/push steps below.
+      DUMPRX_OUTDIR: /tmp/out
+
+    steps:
+      # Cleanup only runs when free space is low (upstream DumprX logic).
+      - name: Free Disk Space (Ubuntu)
+        env:
+          FREE_DISK_MODE: ${{ inputs.free_disk }}
+        run: |
+          df -h /
+          MIN_FREE_GB=70
+          avail_kb=$(df --output=avail -k / | tail -1)
+          avail_gb=$((avail_kb / 1024 / 1024))
+          echo "Available disk space: ${avail_gb} GiB (minimum needed: ${MIN_FREE_GB} GiB, mode: ${FREE_DISK_MODE})"
+          if [[ "${FREE_DISK_MODE}" == "never" ]]; then
+            echo "Skipping disk cleanup (free_disk=never)."
+            exit 0
+          fi
+          if [[ "${FREE_DISK_MODE}" != "auto" && "${FREE_DISK_MODE}" != "always" ]]; then
+            echo "::error::free_disk must be auto, always or never"
+            exit 1
+          fi
+          if [[ "${FREE_DISK_MODE}" != "always" ]] && (( avail_gb >= MIN_FREE_GB )); then
+            echo "Skipping disk cleanup: ${avail_gb} GiB free is enough."
+            exit 0
+          fi
+          echo "Freeing disk space..."
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc /usr/local/.ghcup &
+          sudo docker image prune --all --force >/dev/null 2>&1 &
+          {
+            sudo apt-get remove -y --fix-missing '^aspnetcore-.*' '^dotnet-.*' '^llvm-.*' 'php.*' '^mongodb-.*' '^mysql-.*' azure-cli google-chrome-stable firefox powershell mono-devel libgl1-mesa-dri google-cloud-sdk || true
+            sudo apt-get remove -y google-cloud-cli || true
+            sudo apt-get autoremove -y || true
+            sudo apt-get clean || true
+          } &
+          wait
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile || true
+          df -h /
+
+      - name: Checkout DumprX (pinned)
+        uses: actions/checkout@v6
+        with:
+          repository: ramabondanp/DumprX
+          ref: b420cefd5c4edf2ab52e5c1f9b470be0e55897af
+          path: dumprx
+
+      - name: Install system dependencies
+        working-directory: dumprx
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            unace unrar zip unzip p7zip-full p7zip-rar sharutils rar \
+            uudeview mpack arj cabextract device-tree-compiler liblzma-dev \
+            python3-pip brotli liblz4-tool axel gawk aria2 detox cpio \
+            rename liblz4-dev jq git-lfs rsync file libarchive-tools
+
+      - name: Install uv
+        working-directory: dumprx
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Set up SSH
+        working-directory: dumprx
+        env:
+          GITLAB_SSH_KEY: ${{ secrets.GITLAB_SSH_KEY }}
+          GITHUB_SSH_KEY: ${{ secrets.GITHUB_SSH_KEY }}
+          GITLAB_INSTANCE: ${{ secrets.GITLAB_INSTANCE || 'gitlab.com' }}
+        run: |
+          mkdir -p ~/.ssh
+          if [[ "${{ inputs.target }}" == "github" ]]; then
+            echo "${GITHUB_SSH_KEY}" > ~/.ssh/id_ed25519
+            ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+            echo "Configured SSH for github.com"
+          else
+            echo "${GITLAB_SSH_KEY}" > ~/.ssh/id_ed25519
+            ssh-keyscan -H "${GITLAB_INSTANCE}" >> ~/.ssh/known_hosts 2>/dev/null
+            echo "Configured SSH for ${GITLAB_INSTANCE}"
+          fi
+          chmod 600 ~/.ssh/id_ed25519
+          git config --global user.email "dumprx@github.actions"
+          git config --global user.name "DumprX CI"
+
+      - name: Verify SSH connection
+        working-directory: dumprx
+        env:
+          GITLAB_INSTANCE: ${{ secrets.GITLAB_INSTANCE || 'gitlab.com' }}
+        run: |
+          if [[ "${{ inputs.target }}" == "github" ]]; then
+            HOST="github.com"
+            SSH_USER="git"
+            KEY_NAME="GITHUB_SSH_KEY"
+          else
+            HOST="${GITLAB_INSTANCE}"
+            SSH_USER="git"
+            KEY_NAME="GITLAB_SSH_KEY"
+          fi
+          echo "Testing SSH connection to ${HOST}..."
+          if ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -T "${SSH_USER}@${HOST}" 2>&1; then
+            echo "SSH connection successful."
+          else
+            exit_code=$?
+            # ssh -T returns 1 on success (remote closes), any other code is an actual error
+            if [ "$exit_code" -eq 1 ]; then
+              echo "SSH connection successful (exit code 1 = remote closed)."
+            else
+              echo "::error::SSH connection to ${HOST} failed with exit code ${exit_code}."
+              echo "::error::Check that ${KEY_NAME} is a valid private key registered on your ${HOST} account."
+              exit "$exit_code"
+            fi
+          fi
+
+      # dumper.sh falls back to `git config user.name` as the GitLab
+      # namespace when GITLAB_GROUP is empty; "DumprX CI" is not a valid
+      # namespace, so resolve the token owner's username for that case.
+      - name: Resolve GitLab username (fallback namespace)
+        working-directory: dumprx
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GITLAB_GROUP: ${{ secrets.GITLAB_GROUP }}
+        run: |
+          if [[ "${{ inputs.target }}" == "gitlab" && -z "${GITLAB_GROUP}" && -n "${GITLAB_TOKEN}" ]]; then
+            username=$(curl -fsS -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" "https://${{ secrets.GITLAB_INSTANCE || 'gitlab.com' }}/api/v4/user" | jq -r '.username // empty')
+            if [[ -n "$username" ]]; then
+              git config --global user.name "$username"
+              echo "GitLab username for fallback namespace: $username"
+            fi
+          fi
+
+      # GH_TOKEN secret -> GITHUB_TOKEN in .dumprxenv. The secret is not
+      # named GITHUB_TOKEN because that name is reserved for the built-in
+      # Actions token, which cannot create repositories.
+      - name: Write .dumprxenv
+        working-directory: dumprx
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GITLAB_INSTANCE: ${{ secrets.GITLAB_INSTANCE || 'gitlab.com' }}
+          GITLAB_GROUP: ${{ secrets.GITLAB_GROUP }}
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_ORG: ${{ secrets.GITHUB_ORG }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+        run: |
+          if [[ "${{ inputs.target }}" == "github" ]]; then
+            {
+              echo "export GITHUB_TOKEN=\"${GITHUB_TOKEN}\""
+              echo "export GITHUB_ORG=\"${GITHUB_ORG}\""
+              echo "export TG_TOKEN=\"${TG_TOKEN}\""
+              echo "export TG_CHAT=\"${TG_CHAT}\""
+            } > .dumprxenv
+          else
+            {
+              echo "export GITLAB_TOKEN=\"${GITLAB_TOKEN}\""
+              echo "export GITLAB_INSTANCE=\"${GITLAB_INSTANCE}\""
+              echo "export GITLAB_GROUP=\"${GITLAB_GROUP}\""
+              echo "export TG_TOKEN=\"${TG_TOKEN}\""
+              echo "export TG_CHAT=\"${TG_CHAT}\""
+            } > .dumprxenv
+          fi
+
+      - name: Validate inputs
+        working-directory: dumprx
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GITLAB_SSH_KEY: ${{ secrets.GITLAB_SSH_KEY }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_SSH_KEY: ${{ secrets.GITHUB_SSH_KEY }}
+        run: |
+          if [[ -z "${{ inputs.firmware_url }}" ]]; then
+            echo "::error::firmware_url input is required"
+            exit 1
+          fi
+          if [[ "${{ inputs.target }}" == "github" ]]; then
+            if [[ -z "${GH_TOKEN}" ]]; then
+              echo "::error::GH_TOKEN secret is required for github target"
+              exit 1
+            fi
+            if [[ -z "${GITHUB_SSH_KEY}" ]]; then
+              echo "::error::GITHUB_SSH_KEY secret is required for github target"
+              exit 1
+            fi
+          else
+            if [[ -z "${GITLAB_TOKEN}" ]]; then
+              echo "::error::GITLAB_TOKEN secret is required"
+              exit 1
+            fi
+            if [[ -z "${GITLAB_SSH_KEY}" ]]; then
+              echo "::error::GITLAB_SSH_KEY secret is required"
+              exit 1
+            fi
+          fi
+
+      - name: Extract firmware (local mode)
+        working-directory: dumprx
+        env:
+          FIRMWARE_URL: ${{ inputs.firmware_url }}
+        run: |
+          chmod +x dumper.sh
+          ./dumper.sh -l "${FIRMWARE_URL}"
+
+      - name: Prune unnecessary data
+        working-directory: dumprx
+        run: |
+          rm -rf /tmp/out/tr_region/operator/
+          echo "Auto-detecting and deleting Google Apps..."
+          find /tmp/out -type f -name "*.apk" | grep -iE "google|gms|velvet|chrome|youtube|ytmusic|gmail|maps|photos|meet|arcore|speechservices|wellbeing|talkback|setupwizard|androidauto|partnersetup|playautoinstall|privatecompute|familylink|phonesky|trichromelibrary|captiveportallogingoogle|documentsuigoogle|networkstackgoogle" | while read -r apk; do
+            echo "Deleting: $apk"
+            rm -f "$apk"
+          done
+          # Remove now-empty directories
+          find /tmp/out -type d -empty -delete
+          df -h /tmp/out | tail -1
+
+      - name: Push firmware
+        working-directory: dumprx
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          PUBLIC_FLAG="${{ inputs.visibility == 'public' && '--public' || '' }}"
+          if [[ "${TARGET}" == "github" ]]; then
+            ./dumper.sh -b -p $PUBLIC_FLAG
+          else
+            ./dumper.sh -g -p $PUBLIC_FLAG
+          fi
