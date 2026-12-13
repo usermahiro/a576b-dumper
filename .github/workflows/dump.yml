@@ -360,14 +360,18 @@ jobs:
             [[ -n "$FILE_ID" ]] || FILE_ID=$(printf '%s' "${FIRMWARE_URL}" | sed -n 's|.*/file/d/\([^/]*\).*|\1|p')
             [[ -n "$FILE_ID" ]] || FILE_ID=$(printf '%s' "${FIRMWARE_URL}" | sed -r 's/.*([0-9a-zA-Z_-]{33}).*/\1/')
             [[ -n "$FILE_ID" ]] || { echo "::error::could not parse file ID from $FIRMWARE_URL"; exit 1; }
-            pip3 install --break-system-packages gdown || pip3 install gdown
+            pip3 install --break-system-packages requests 2>/dev/null || pip3 install requests || true
             mkdir -p input
-            # Drive enforces a per-file download quota ("Too many users
-            # have viewed or downloaded this file recently") and shared
-            # datacenter runner IPs hit it easily. Retry with backoff --
-            # the quota window resetting mid-run is common. If every
-            # attempt fails, re-run later or use a copy of the file in
-            # your own Google Drive (fresh quota).
+            # Drive download: gdown cannot fetch large shared files any more
+            # (its no-range/open-range GETs get the quota page, and modern
+            # Drive needs the virus-scan uuid that gdown's endpoint flow
+            # no longer surfaces). drive_dl.py below downloads in FINITE
+            # Range chunks (bytes=a-b), fresh uuid per chunk, with resume:
+            # finite-range confirm GETs reliably return 206 while full/
+            # open-ended GETs get 'Quota exceeded'. Cookies (if set) are
+            # loaded by the script so private files owned by that account
+            # work too; values are never printed.
+            cookie_file=""
             cookie_args=()
             if [[ -n "${GDRIVE_COOKIES:-}" || -n "${GDRIVE_COOKIES_B64:-}" ]]; then
               cookie_file="${RUNNER_TEMP:-/tmp}/gdrive_cookies.txt"
@@ -448,26 +452,201 @@ jobs:
             else
               echo "::warning::No GDRIVE_COOKIES secret: downloading anonymously. Large/shared Drive files usually fail here with 'Too many users have viewed or downloaded this file recently', and private (Restricted) files fail with 'Cannot retrieve the public link' -- set the file to 'Anyone with the link' or see README 'Cara isi GDRIVE_COOKIES'."
             fi
+            dl_script="${RUNNER_TEMP:-/tmp}/drive_dl.py"
+            cat > "$dl_script" <<'PYEOF'
+          import os, re, sys, time
+          from urllib.parse import urlencode
+          import requests
+
+          # Empirical Drive behaviour for large shared files (tested 2026-12-13):
+          # a confirm GET with NO Range, or an open-ended Range (bytes=0-), gets
+          # the "Quota exceeded / Too many users" page, while a FINITE Range
+          # (bytes=a-b) reliably gets 206 + the bytes. gdown only ever sends
+          # no-range/open requests, which is why it always fails on such files.
+          # So: download in finite chunks, fresh virus-scan uuid per chunk.
+
+          UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+          FID = sys.argv[1]
+          OUT = sys.argv[2]
+          CHUNK = int(os.environ.get("GD_CHUNK") or 256 * 1024 * 1024)
+          ATTEMPTS = int(os.environ.get("GD_ATTEMPTS") or 8)
+          COOKIE_FILE = os.environ.get("GDRIVE_COOKIE_FILE") or ""
+          MAX_BYTES = int(os.environ.get("GD_MAX_BYTES") or 0)  # test hook only
+          BASE = "https://drive.usercontent.google.com/download"
+
+          def new_session():
+              sess = requests.Session()
+              sess.headers.update({"User-Agent": UA})
+              if COOKIE_FILE and os.path.exists(COOKIE_FILE):
+                  from http.cookiejar import MozillaCookieJar
+                  jar = MozillaCookieJar(COOKIE_FILE)
+                  try:
+                      jar.load(ignore_discard=True, ignore_expires=True)
+                      sess.cookies.update(jar)
+                  except Exception as e:
+                      print(f"::warning::could not load cookies ({e}); continuing anonymously")
+              return sess
+
+          def classify(body):
+              if "Too many users have viewed or downloaded" in body or "Quota exceeded" in body:
+                  return "quota", ""
+              m = re.search(r'<form id="download-form"[^>]*action="([^"]+)"', body)
+              if m:
+                  params = {"id": FID, "export": "download", "confirm": "t"}
+                  for k, v in re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', body):
+                      params[k] = v
+                  action = m.group(1).replace("&amp;", "&")
+                  return "form", action + ("&" if "?" in action else "?") + urlencode(params)
+              title = re.search(r"<title>([^<]+)</title>", body)
+              snippet = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body))[:200]
+              return "other", f"title={title.group(1) if title else '?'} snippet={snippet}"
+
+          def is_binary(resp):
+              return ("attachment" in resp.headers.get("Content-Disposition", "")
+                      or "octet-stream" in resp.headers.get("Content-Type", ""))
+
+          def fetch_chunk(start, end):
+              """Return (response, total) positioned at chunk start-end, or retry.
+
+              Retries with a fresh session/uuid on quota/other pages. Raises
+              SystemExit(3/4) after ATTEMPTS failures for this chunk."""
+              rng = {"Range": f"bytes={start}-{end}"}
+              last = "other"
+              for attempt in range(1, ATTEMPTS + 1):
+                  sess = new_session()
+                  try:
+                      r = sess.get(f"{BASE}?id={FID}&export=download", headers=rng,
+                                   stream=True, timeout=120)
+                  except requests.RequestException as e:
+                      print(f"chunk @{start}: attempt {attempt}: probe error {e}", flush=True)
+                      time.sleep(10)
+                      continue
+                  if is_binary(r):
+                      total = parse_total(r, end)
+                      return r, total
+                  body = r.content[:2 * 1024 * 1024].decode("utf-8", "replace")
+                  r.close()
+                  kind, payload = classify(body)
+                  if kind == "quota":
+                      last = kind
+                      print(f"chunk @{start}: attempt {attempt}: DRIVE_QUOTA", flush=True)
+                      time.sleep(10)
+                      continue
+                  if kind == "other":
+                      last = kind
+                      print(f"chunk @{start}: attempt {attempt}: DRIVE_PARSE_FAIL {payload}", flush=True)
+                      time.sleep(10)
+                      continue
+                  try:
+                      r2 = sess.get(payload, headers=rng, stream=True, timeout=120)
+                  except requests.RequestException as e:
+                      print(f"chunk @{start}: attempt {attempt}: confirm error {e}", flush=True)
+                      time.sleep(10)
+                      continue
+                  if is_binary(r2):
+                      return r2, parse_total(r2, end)
+                  body2 = r2.content[:2 * 1024 * 1024].decode("utf-8", "replace")
+                  r2.close()
+                  kind2, _ = classify(body2)
+                  last = kind2
+                  print(f"chunk @{start}: attempt {attempt}: confirm got {kind2}", flush=True)
+                  time.sleep(10)
+              print(f"DRIVE_GIVEUP chunk @{start} last={last}")
+              sys.exit(3 if last == "quota" else 4)
+
+          def parse_total(resp, end):
+              cr = resp.headers.get("Content-Range", "")
+              m = re.search(r"/(\d+)$", cr)
+              if m:
+                  return int(m.group(1))
+              cl = resp.headers.get("Content-Length")
+              return (end + 1) if cl is None else int(cl)
+
+          def write_chunk(resp, start, expected):
+              """Stream resp into OUT at offset start; return bytes written."""
+              written = 0
+              with open(OUT, "r+b") as fh:
+                  fh.seek(start)
+                  for chunk in resp.iter_content(1024 * 512):
+                      if chunk:
+                          fh.write(chunk)
+                          written += len(chunk)
+              resp.close()
+              return written
+
+          def stream_all(resp):
+              """200 response = whole file; stream it from offset 0."""
+              written = 0
+              with open(OUT, "wb") as fh:
+                  for chunk in resp.iter_content(1024 * 512):
+                      if chunk:
+                          fh.write(chunk)
+                          written += len(chunk)
+              resp.close()
+              return written
+
+          # --- main -------------------------------------------------------------
+          open(OUT, "ab").close()  # ensure exists so r+b works; keep partial if any
+          existing = os.path.getsize(OUT)
+          # Tiny probe chunk (finite range) learns the total size and gives the
+          # first 16 bytes; rewriting them at offset 0 is idempotent on resume.
+          resp, total = fetch_chunk(0, 15)
+          if resp.status_code == 200:
+              # Server ignored Range: this response is the whole file.
+              got = stream_all(resp)
+              print(f"Done (no-range fallback): {got} bytes")
+              sys.exit(0 if got == total else 6)
+          if write_chunk(resp, 0, 16) != 16:
+              print("::error::short probe chunk")
+              sys.exit(6)
+          print(f"total size {total} bytes; existing partial {existing} bytes")
+          if existing == total:
+              start = total
+          elif 16 < existing < total:
+              start = existing
+              print(f"Resuming from {start} bytes")
+          else:
+              start = 16
+              with open(OUT, "r+b") as fh:
+                  fh.truncate(16)
+
+          while start < total:
+              real_end = min(start + CHUNK - 1, total - 1)
+              resp, _ = fetch_chunk(start, real_end)
+              if resp.status_code == 200:
+                  resp.close()
+                  print(f"::error::server ignored Range at {start} (200); aborting")
+                  sys.exit(6)
+              expected = real_end - start + 1
+              got = write_chunk(resp, start, expected)
+              if got != expected:
+                  print(f"::error::short chunk @{start}: got {got} want {expected}")
+                  sys.exit(6)
+              start = real_end + 1
+              print(f"... {start}/{total} bytes ({start * 100 // total}%)", flush=True)
+              if MAX_BYTES and start >= MAX_BYTES:
+                  print(f"GD_MAX_BYTES reached ({start}), stopping (test)")
+                  sys.exit(9)
+
+          print(f"Done: {start} bytes")
+          with open(OUT, "rb") as fh:
+              magic = fh.read(4)
+          print(f"magic={magic!r}")
+          if magic[:2] != b"PK" and not magic.startswith(b"\x28\xb5\x2f\xfd"):
+              print("::error::downloaded file does not start with PK (zip) magic")
+              sys.exit(5)
+          PYEOF
             ok=0
             for attempt in 1 2 3; do
-              echo "gdown attempt $attempt/3..."
-              # --continue/--retries resume a partial download instead
-              # of deleting a multi-GB file on a transient failure.
-              if gdown "${cookie_args[@]}" --continue --retries 2 "$FILE_ID" -O input/fw.zip 2>&1 | tee "${RUNNER_TEMP:-/tmp}/gdown.log"; then ok=1; break; fi
-              if grep -qi "Too many users have viewed or downloaded" "${RUNNER_TEMP:-/tmp}/gdown.log"; then
-                echo "::error::Drive quota untuk file ini (termasuk dengan cookies). Retry di run yang sama tidak menolong (window-nya sampai 24 jam). Fix: (1) pastikan GDRIVE_COOKIES valid/baru, atau (2) di browser kamu sendiri klik 'Make a copy' file ini ke Google Drive kamu lalu pakai link copy-an itu, atau (3) tunggu quota reset lalu re-run clean."
-                break
-              fi
-              if grep -qi "Cannot retrieve the public link" "${RUNNER_TEMP:-/tmp}/gdown.log"; then
-                echo "::error::File Drive ini PRIVATE (permission Restricted), jadi gdown anonim tidak bisa download. Retry tidak akan menolong. Pilih salah satu: (A) Di Drive kamu ubah file copy-an ini: klik kanan > Share > Share > General access: 'Anyone with the link' (Viewer) > Done, lalu re-run; atau (B) pasang secret GDRIVE_COOKIES dari akun Google pemilik file ini (gh -R usermahiro/a576b-dumper secret set GDRIVE_COOKIES < cookies.txt, lihat README) lalu re-run clean."
-                break
-              fi
+              echo "drive downloader attempt $attempt/3 (resumes partial input/fw.zip)..."
+              if GDRIVE_COOKIE_FILE="$cookie_file" python3 "$dl_script" "$FILE_ID" input/fw.zip; then ok=1; break; fi
               case $attempt in
                 1) wait_s=30 ;; 2) wait_s=120 ;; *) wait_s=0 ;;
               esac
-              [[ $wait_s -gt 0 ]] && { echo "gdown failed, retrying in ${wait_s}s..."; sleep $wait_s; }
+              [[ $wait_s -gt 0 ]] && { echo "download failed, retrying in ${wait_s}s..."; sleep $wait_s; }
             done
-            [[ $ok -eq 1 ]] || { echo "::error::gdown failed (see log above). Causes: (1) 'Cannot retrieve the public link' = file is private -- set 'Anyone with the link' or install GDRIVE_COOKIES from the file owner's account; (2) 'Too many users...' = Drive quota exhausted -- make your own Drive copy or wait, then re-run clean."; exit 1; }
+            [[ $ok -eq 1 ]] || { echo "::error::drive downloader failed (see DRIVE_QUOTA / DRIVE_PARSE_FAIL / DRIVE_GIVEUP markers above). Quota = Drive refused this file repeatedly: set file to 'Anyone with the link', install GDRIVE_COOKIES from the owner's account, make your own Drive copy, or wait and re-run clean."; exit 1; }
             # ponytail: warn only -- a 22GB fw cannot fit GitHub's 10GB
             # cache (dirty mode will re-download next run) and may fill
             # the runner disk during extraction.
