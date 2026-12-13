@@ -5,10 +5,10 @@ name: Dump Firmware (DumprX)
 # result to GitLab (default) or GitHub. No device-specific extraction,
 # no needed-files packing.
 #
-# The default link is the current A576B firmware on Google Drive;
-# replace it with any other firmware link/filehost URL to dump that
-# instead (mega.nz | mediafire | gdrive | onedrive | androidfilehost |
-# direct download link).
+# The default link is the current firmware on Google Drive
+# (SM-S948B, ~22GB); replace it with any other firmware link/filehost
+# URL to dump that instead (mega.nz | mediafire | gdrive | onedrive |
+# androidfilehost | direct download link).
 on:
   workflow_dispatch:
     inputs:
@@ -16,7 +16,7 @@ on:
         description: 'Firmware link (default: current A576B firmware)'
         type: string
         required: true
-        default: 'https://drive.google.com/file/d/1lIPWCII97dKk2g4o0W2hc2qyrLIKxQPz/view?usp=sharing'
+        default: 'https://drive.usercontent.google.com/download?id=1jWV7HeCyrGEmoafFTRP5tLe90bwh2zK9&export=download&authuser=0'
       cache_mode:
         description: 'dirty = reuse cached firmware download from previous run; clean = download fresh'
         type: choice
@@ -105,12 +105,14 @@ jobs:
           ref: b420cefd5c4edf2ab52e5c1f9b470be0e55897af
           path: dumprx
 
-      # Firmware cache (dumprx/input). The A576B fw.zip alone is 9.1GB,
-      # just under GitHub's 10GB-per-repo cache limit, so only the
-      # download is cached -- caching the extracted dump too would
-      # exceed the limit and evict the firmware cache. Dirty mode
-      # restores the most recent cache for this exact firmware URL;
-      # clean mode skips the restore and saves a fresh copy.
+      # Firmware cache (dumprx/input). Only the download is cached --
+      # caching the extracted dump too would exceed GitHub's
+      # 10GB-per-repo cache limit and evict the firmware cache.
+      # Files >10GB (e.g. the default 22GB S948B zip) cannot be
+      # cached at all: the save step skips them, so dirty mode still
+      # re-downloads those on every run. Dirty mode restores the most
+      # recent cache for this exact firmware URL; clean mode skips
+      # the restore and saves a fresh copy.
       - name: Compute firmware cache key
         id: cachekey
         if: ${{ inputs.cache_mode == 'dirty' || inputs.cache_mode == 'clean' }}
@@ -323,10 +325,15 @@ jobs:
           # Optional: Netscape-format Google cookies exported from a
           # logged-in browser. With these, gdown downloads as your own
           # Google account instead of anonymously from a shared runner
-          # IP (which is what trips Drive's per-file quota).
+          # IP (which is what trips Drive's per-file quota). Accepted
+          # forms: raw cookies.txt contents, base64 of that file
+          # (single line -- safest to copy-paste), literal-\n text, or
+          # a "Cookie: SID=...; PSID=..." header (see README).
           GDRIVE_COOKIES: ${{ secrets.GDRIVE_COOKIES }}
+          GDRIVE_COOKIES_B64: ${{ secrets.GDRIVE_COOKIES_B64 }}
         run: |
           chmod +x dumper.sh
+          set -o pipefail
           # FW_CACHED_FILE is workspace-relative (dumprx/input/...), but
           # this step runs inside dumprx/, so resolve it to an absolute
           # path BEFORE testing it -- "-s $FW_CACHED_FILE" would look
@@ -362,26 +369,110 @@ jobs:
             # attempt fails, re-run later or use a copy of the file in
             # your own Google Drive (fresh quota).
             cookie_args=()
-            if [[ -n "${GDRIVE_COOKIES:-}" ]]; then
+            if [[ -n "${GDRIVE_COOKIES:-}" || -n "${GDRIVE_COOKIES_B64:-}" ]]; then
               cookie_file="${RUNNER_TEMP:-/tmp}/gdrive_cookies.txt"
-              printf '%s' "$GDRIVE_COOKIES" > "$cookie_file"
+              # Normalize whatever form was pasted into the secret
+              # (raw Netscape file, base64 of it, literal \n text, or
+              # Cookie: header) into a valid Netscape cookies.txt.
+              # Copy-pasting into the web UI corrupts tabs/newlines,
+              # so all of those must work; cookie VALUES are never
+              # printed, only names/count.
+              GDRIVE_COOKIE_FILE="$cookie_file" python3 - <<'PYEOF'
+          import base64, os, re, sys
+          out = os.environ["GDRIVE_COOKIE_FILE"]
+          raw = (os.environ.get("GDRIVE_COOKIES_B64") or os.environ.get("GDRIVE_COOKIES") or "").strip()
+          # Strip one layer of surrounding quotes from a quoted paste.
+          if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+              raw = raw[1:-1].strip()
+          def try_b64(s):
+              t = re.sub(r"\s+", "", s)
+              if not t or len(t) % 4 or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", t):
+                  return None
+              try:
+                  dec = base64.b64decode(t, validate=True).decode("utf-8", "replace")
+              except Exception:
+                  return None
+              return dec if ("google.com" in dec and "\t" in dec) else None
+          text = None
+          if os.environ.get("GDRIVE_COOKIES_B64"):
+              text = try_b64(raw)
+              if text is None:
+                  sys.exit("::error::GDRIVE_COOKIES_B64 is not valid base64 of a cookies.txt file. Re-run: base64 -w0 cookies.txt")
+          if text is None:
+              text = try_b64(raw) or raw
+          if "\\n" in text and "\n" not in text.strip():
+              text = text.replace("\\t", "\t").replace("\\n", "\n")
+              print("Expanded literal \\n sequences in GDRIVE_COOKIES")
+          text = text.replace("\r\n", "\n").replace("\r", "\n")
+          expiry = "1893456000"  # 2030
+          lines = []
+          if "SID=" in text and ";" in text and "google.com" not in text:
+              # Header form: "Cookie: SID=...; PSID=..." or bare pairs.
+              body = re.sub(r"(?i)^cookie:\s*", "", text.strip())
+              pairs = [p.strip() for p in body.split(";") if "=" in p]
+              for p in pairs:
+                  k, v = p.split("=", 1)
+                  lines.append(f".google.com\tTRUE\t/\tTRUE\t{expiry}\t{k.strip()}\t{v.strip()}")
+          else:
+              for ln in text.split("\n"):
+                  ln = ln.strip("\n")
+                  if not ln.strip():
+                      continue
+                  if ln.lstrip().startswith("#"):
+                      lines.append(ln)
+                      continue
+                  f = ln.split("\t")
+                  if len(f) < 7:  # tabs collapsed to spaces by copy-paste
+                      f = ln.split()
+                  if len(f) >= 7:
+                      lines.append("\t".join(f[:6] + [" ".join(f[6:])]))
+                  else:
+                      lines.append(ln)
+          if not lines or not lines[0].startswith("#"):
+              lines.insert(0, "# Netscape HTTP Cookie File")
+          names = []
+          for ln in lines:
+              f = ln.split("\t")
+              if len(f) >= 7 and not ln.startswith("#"):
+                  names.append(f[5])
+          if not ({"SID", "PSID", "__Secure-1PSID", "__Secure-3PSID"} & set(names)):
+              sys.exit("::error::GDRIVE_COOKIES has no Google SID/PSID cookie (found: %s). Export cookies.txt again from drive.google.com while LOGGED IN (extension 'Get cookies.txt LOCALLY'), then: gh -R usermahiro/a576b-dumper secret set GDRIVE_COOKIES < cookies.txt" % (", ".join(sorted(set(names))) or "none"))
+          with open(out, "w") as fh:
+              fh.write("\n".join(lines) + "\n")
+          print(f"Cookies OK: {len(names)} entries, names: {', '.join(sorted(set(names)))} (values hidden)")
+          PYEOF
               chmod 600 "$cookie_file"
               cookie_args=(--cookies "$cookie_file")
               echo "GDRIVE_COOKIES set: downloading as signed-in Google account."
               trap 'rm -f "$cookie_file"' EXIT
+            else
+              echo "::warning::No GDRIVE_COOKIES secret: downloading anonymously. Large/shared Drive files usually fail here with 'Too many users have viewed or downloaded this file recently' -- see README 'Cara isi GDRIVE_COOKIES'."
             fi
             ok=0
-            for attempt in 1 2 3 4 5 6; do
-              echo "gdown attempt $attempt/6..."
-              if gdown "${cookie_args[@]}" "$FILE_ID" -O input/fw.zip; then ok=1; break; fi
-              rm -f input/fw.zip
+            for attempt in 1 2 3; do
+              echo "gdown attempt $attempt/3..."
+              # --continue/--retries resume a partial download instead
+              # of deleting a multi-GB file on a transient failure.
+              if gdown "${cookie_args[@]}" --continue --retries 2 "$FILE_ID" -O input/fw.zip 2>&1 | tee "${RUNNER_TEMP:-/tmp}/gdown.log"; then ok=1; break; fi
+              if grep -qi "Too many users have viewed or downloaded" "${RUNNER_TEMP:-/tmp}/gdown.log"; then
+                echo "::error::Drive quota untuk file ini (termasuk dengan cookies). Retry di run yang sama tidak menolong (window-nya sampai 24 jam). Fix: (1) pastikan GDRIVE_COOKIES valid/baru, atau (2) di browser kamu sendiri klik 'Make a copy' file ini ke Google Drive kamu lalu pakai link copy-an itu, atau (3) tunggu quota reset lalu re-run clean."
+                break
+              fi
               case $attempt in
-                1) wait_s=30 ;; 2) wait_s=60 ;; 3) wait_s=120 ;;
-                4) wait_s=240 ;; 5) wait_s=480 ;; *) wait_s=0 ;;
+                1) wait_s=30 ;; 2) wait_s=120 ;; *) wait_s=0 ;;
               esac
-              [[ $wait_s -gt 0 ]] && { echo "gdown failed (Drive quota?), retrying in ${wait_s}s..."; sleep $wait_s; }
+              [[ $wait_s -gt 0 ]] && { echo "gdown failed, retrying in ${wait_s}s..."; sleep $wait_s; }
             done
-            [[ $ok -eq 1 ]] || { echo "::error::gdown failed after 6 attempts (Drive download quota for this file?). Wait a while and re-run, or make a copy of the file in your own Google Drive and use its link."; exit 1; }
+            [[ $ok -eq 1 ]] || { echo "::error::gdown failed (see log above). If it says 'Too many users...' the file quota is exhausted for the anonymous/signed-in account used -- make your own Drive copy or wait, then re-run."; exit 1; }
+            # ponytail: warn only -- a 22GB fw cannot fit GitHub's 10GB
+            # cache (dirty mode will re-download next run) and may fill
+            # the runner disk during extraction.
+            fw_bytes=$(stat -c%s input/fw.zip)
+            echo "Downloaded firmware bytes: $fw_bytes"
+            df -h / | tail -1
+            if (( fw_bytes > 10000000000 )); then
+              echo "::warning::Firmware >10GB ($fw_bytes bytes): GitHub cache max 10GB, so dirty/cache-reuse CANNOT save it -- next run downloads again. Extraction may also run out of runner disk."
+            fi
             ls -lh input/fw.zip
             file input/fw.zip
             if head -c 15 input/fw.zip | grep -qiE 'doctype|html'; then
@@ -405,8 +496,16 @@ jobs:
           find /tmp/out -type d -empty -delete
           df -h /tmp/out | tail -1
 
-      - name: Save firmware cache
+      - name: Check firmware size for cache
         if: ${{ steps.extract.outcome == 'success' && steps.probe.outputs.cached != 'true' }}
+        id: fwsize
+        run: |
+          bytes=$(find dumprx/input -maxdepth 1 -type f -size +100M -printf '%s\n' 2>/dev/null | sort -rn | head -n1)
+          echo "bytes=${bytes:-0}" >> "$GITHUB_OUTPUT"
+          echo "Firmware bytes for cache check: ${bytes:-0} (GitHub cache limit ~10GB)"
+
+      - name: Save firmware cache
+        if: ${{ steps.extract.outcome == 'success' && steps.probe.outputs.cached != 'true' && fromJSON(steps.fwsize.outputs.bytes) < 10000000000 && fromJSON(steps.fwsize.outputs.bytes) > 0 }}
         # Files >10GB (e.g. 23.5GB firmwares) cannot be cached; that
         # must never fail the job.
         continue-on-error: true

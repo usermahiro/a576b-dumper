@@ -9,15 +9,16 @@ DumprX supports works.
 
 1. Go to **Actions → Dump Firmware (DumprX) → Run workflow**.
 2. `firmware_url`: paste the firmware link. Default is the current
-   A576B firmware (`https://drive.google.com/file/d/1lIPWCII97dKk2g4o0W2hc2qyrLIKxQPz/view?usp=sharing`),
+   firmware (`https://drive.usercontent.google.com/download?id=1jWV7HeCyrGEmoafFTRP5tLe90bwh2zK9&export=download&authuser=0`),
    so you can just run it as-is.
 3. `target`: `gitlab` (default) or `github`; `visibility`: `private`
    (default) or `public`.
 4. `cache_mode`: `dirty` (default) reuses the firmware download cached
    from the previous run for the same link (skips re-download);
    `clean` downloads fresh and refreshes the cache. Only the firmware
-   file is cached — it is ~9GB for A576B, near GitHub's 10GB cache
-   limit, so the extracted dump is not cached.
+   file is cached, and only if it fits GitHub's ~10GB cache limit —
+   the default firmware is ~22GB, so it is **never cached** and every
+   run re-downloads it (the extracted dump is not cached either).
 
 Supported links: direct download URL, Google Drive, Mega.nz,
 MediaFire, OneDrive, AndroidFileHost. Supported files include
@@ -43,7 +44,46 @@ The dumped repo lands at:
 | `GITHUB_SSH_KEY`  | github       | Private SSH key registered on GitHub |
 | `GITHUB_ORG`      | optional     | Org to create repos under; empty = token owner |
 | `TG_TOKEN`, `TG_CHAT` | optional | Telegram notification on success |
-| `GDRIVE_COOKIES`    | optional     | Netscape-format cookies exported from a browser logged in to Google Drive. Downloads then run as your own account instead of anonymously (shared runner IPs often hit Drive's per-file download quota). Treat like a password; it can expire |
+| `GDRIVE_COOKIES`    | optional     | Netscape `cookies.txt` exported from a browser logged in to Google Drive (raw file, base64 of it, or `Cookie:` header — all auto-detected). Downloads then run as your own account instead of anonymously (shared runner IPs hit Drive's per-file download quota). Treat like a password; it can expire. See "Cara isi GDRIVE_COOKIES" below |
+| `GDRIVE_COOKIES_B64` | optional    | Alias of `GDRIVE_COOKIES` for a base64-encoded `cookies.txt` (single line) |
+
+## Cara isi `GDRIVE_COOKIES` (biar download Drive nggak kena quota)
+
+Di browser download-nya bisa karena kamu login + klik **"Tetap
+download"** (bypass virus-scan). Di GitHub Actions tidak ada klik itu,
+dan IP runner yang dibagi-bagi kena error *"Too many users have
+viewed or downloaded this file recently"*. Cookies login kamu yang
+membuat `gdown` download sebagai akunmu sendiri.
+
+Jangan copy-paste manual ke web UI (tab/newline-nya gampang rusak).
+Cara yang benar, **tanpa copy-paste sama sekali**:
+
+1. Login ke <https://drive.google.com> di browser.
+2. Install extension **"Get cookies.txt LOCALLY"** (Chrome/Edge),
+   atau yang setara di Firefox.
+3. Di halaman `drive.google.com`, klik extension itu → export.
+   Browser mengunduh `cookies.txt`.
+4. Di terminal lokalmu (sekali saja, perlu `gh auth login`):
+
+   ```bash
+   gh -R usermahiro/a576b-dumper secret set GDRIVE_COOKIES < cookies.txt
+   ```
+
+   File dibaca langsung oleh `gh` — tidak ada teks yang di-copy.
+5. Jalankan workflow seperti biasa (`cache_mode: clean` untuk run
+   pertama). Log akan menampilkan `Cookies OK: ... names: SID, PSID
+   ...` (isi cookie tidak pernah dicetak).
+
+Alternatif lewat web UI (tetap aman dari korupsi tab): jalankan
+`base64 -w0 cookies.txt` di terminal, copy **satu baris** hasilnya,
+lalu paste ke secret `GDRIVE_COOKIES` di Settings → Secrets and
+variables → Actions. Workflow otomatis mendeteksi dan men-decode-nya.
+
+> ⚠️ `cookies.txt` isinya sesi login Google penuh (SID/PSID) —
+> perlakukan seperti password: jangan di-commit, jangan di-push ke
+> repo mana pun, jangan dipaste ke chat/logissue. Cookie yang sudah
+> terlanjur tersebar sebaiknya di-revoke: Google Account → Security
+> → Your devices → sign out semua sesi, lalu export ulang.
 
 ## How it works
 
