@@ -43,6 +43,7 @@ The dumped repo lands at:
 | `GITHUB_SSH_KEY`  | github       | Private SSH key registered on GitHub |
 | `GITHUB_ORG`      | optional     | Org to create repos under; empty = token owner |
 | `TG_TOKEN`, `TG_CHAT` | optional | Telegram notification on success |
+| `GDRIVE_COOKIES`    | optional     | Netscape-format cookies exported from a browser logged in to Google Drive. Downloads then run as your own account instead of anonymously (shared runner IPs often hit Drive's per-file download quota). Treat like a password; it can expire |
 
 ## How it works
 
