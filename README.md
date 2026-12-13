@@ -9,7 +9,7 @@ DumprX supports works.
 
 1. Go to **Actions → Dump Firmware (DumprX) → Run workflow**.
 2. `firmware_url`: paste the firmware link. Default is the current
-   firmware (`https://drive.usercontent.google.com/download?id=1jWV7HeCyrGEmoafFTRP5tLe90bwh2zK9&export=download&authuser=0`),
+   firmware (`https://drive.google.com/file/d/1jWV7HeCyrGEmoafFTRP5tLe90bwh2zK9/view?usp=sharing` — the normal Drive page link with the ⋮ three-dot menu),
    so you can just run it as-is.
 3. `target`: `gitlab` (default) or `github`; `visibility`: `private`
    (default) or `public`.
