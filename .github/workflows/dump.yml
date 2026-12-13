@@ -121,16 +121,42 @@ jobs:
           GITLAB_INSTANCE: ${{ secrets.GITLAB_INSTANCE || 'gitlab.com' }}
         run: |
           mkdir -p ~/.ssh
+          # Write + validate the secret key. "error in libcrypto" means
+          # OpenSSH cannot parse it at all: passphrase-protected key,
+          # public key pasted instead of private, PuTTY .ppk, or a
+          # truncated value. Literal "\n" sequences (no real newlines)
+          # are also a common paste mistake, so expand those.
+          write_key() {
+            local key="$1" name="$2" err
+            if [[ "$key" != *$'\n'* && "$key" == *'\n'* ]]; then
+              key="${key//\\n/$'\n'}"
+              echo "Expanded literal \\n sequences in $name"
+            fi
+            printf '%s' "$key" | tr -d '\r' > ~/.ssh/id_ed25519
+            # Ensure a trailing newline.
+            tail -c1 ~/.ssh/id_ed25519 | read -r _ || echo >> ~/.ssh/id_ed25519
+            chmod 600 ~/.ssh/id_ed25519
+            if ! err=$(ssh-keygen -y -P '' -f ~/.ssh/id_ed25519 2>&1 >/dev/null); then
+              echo "::error::$name is not a usable passphrase-less private key: $err"
+              case "$(head -n1 ~/.ssh/id_ed25519)" in
+                ssh-*) echo "::error::$name looks like a PUBLIC key. Paste the contents of the PRIVATE key file (starts with -----BEGIN OPENSSH PRIVATE KEY-----), including both BEGIN/END lines." ;;
+                *PuTTY*) echo "::error::$name is a PuTTY .ppk key. Convert it or generate a fresh OpenSSH key (see README)." ;;
+                *) echo "::error::Most likely a passphrase-protected, truncated, or corrupted key. Generate a fresh key with an EMPTY passphrase (ssh-keygen -t ed25519 -N '' ...) and paste the whole private key into the secret." ;;
+              esac
+              exit 1
+            fi
+            echo "$name OK: $(ssh-keygen -lf ~/.ssh/id_ed25519)"
+            echo "Compare this fingerprint with the key registered on the host; a mismatch also causes Permission denied."
+          }
           if [[ "${{ inputs.target }}" == "github" ]]; then
-            echo "${GITHUB_SSH_KEY}" > ~/.ssh/id_ed25519
+            write_key "$GITHUB_SSH_KEY" "GITHUB_SSH_KEY"
             ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
             echo "Configured SSH for github.com"
           else
-            echo "${GITLAB_SSH_KEY}" > ~/.ssh/id_ed25519
+            write_key "$GITLAB_SSH_KEY" "GITLAB_SSH_KEY"
             ssh-keyscan -H "${GITLAB_INSTANCE}" >> ~/.ssh/known_hosts 2>/dev/null
             echo "Configured SSH for ${GITLAB_INSTANCE}"
           fi
-          chmod 600 ~/.ssh/id_ed25519
           git config --global user.email "dumprx@github.actions"
           git config --global user.name "DumprX CI"
 
