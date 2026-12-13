@@ -371,6 +371,32 @@ jobs:
           path: dumprx/input
           key: fw-${{ steps.cachekey.outputs.hash }}-${{ github.run_id }}
 
+      # Print who the token belongs to, its scopes, and the caller's
+      # access_level in GITLAB_GROUP (40=Maintainer, 50=Owner are needed
+      # to create subgroups). Non-fatal: the patch step below falls back
+      # to creating the project in the parent group if needed.
+      - name: Diagnose GitLab token and group access
+        if: ${{ inputs.target == 'gitlab' }}
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GITLAB_GROUP: ${{ secrets.GITLAB_GROUP }}
+          GITLAB_INSTANCE: ${{ secrets.GITLAB_INSTANCE || 'gitlab.com' }}
+        run: |
+          api="https://${GITLAB_INSTANCE}/api/v4"
+          auth=(-H "PRIVATE-TOKEN: ${GITLAB_TOKEN}")
+          echo "Token owner:"
+          curl -s "${auth[@]}" "$api/user" | jq -r '"  username=\(.username) id=\(.id)"' || true
+          echo "Token scopes (needs api):"
+          curl -s "${auth[@]}" "$api/personal_access_tokens/self" | jq -r '.scopes // .message // "unknown"' || true
+          if [[ -n "${GITLAB_GROUP}" ]]; then
+            gid=$(curl -s "${auth[@]}" "$api/groups/$(printf '%s' "${GITLAB_GROUP}" | jq -sRr @uri)" | jq -r '.id // empty')
+            uid=$(curl -s "${auth[@]}" "$api/user" | jq -r '.id // empty')
+            echo "Group '${GITLAB_GROUP}' id=${gid:-not-found}; subgroup creation needs your access_level >= 40 (Maintainer), 50=Owner:"
+            if [[ -n "$gid" && -n "$uid" ]]; then
+              curl -s "${auth[@]}" "$api/groups/$gid/members/all/$uid" | jq -r '"  access_level=\(.access_level // .message)"' || true
+            fi
+          fi
+
       # DumprX discards the GitLab subgroup-create response (> /dev/null)
       # and then fails with a generic "Could not find subgroup" (run
       # 49125633392). Patch the pinned copy to surface the API response,
@@ -400,6 +426,10 @@ jobs:
                '"${GITLAB_HOST}/api/v4/groups/${SUBGRP_ID}/projects?per_page=100"'),
               ('printf "Error: Could not find subgroup for manufacturer \'%s\'\\n" "${manufacturer}"',
                'printf "Error: Could not find subgroup for manufacturer \'%s\' (see GitLab subgroup create response above; token user needs Maintainer+ in group \'%s\')\\n" "${manufacturer}" "${GIT_ORG}"'),
+              ('printf "Error: Could not find subgroup for manufacturer \'%s\' (see GitLab subgroup create response above; token user needs Maintainer+ in group \'%s\')\\n" "${manufacturer}" "${GIT_ORG}"\n\t\texit 1',
+               'printf "WARNING: subgroup unavailable, falling back to project in parent group as %s-%s\\n" "${mfr_lower}" "${codename}"\n\t\tSUBGRP_ID="${GRP_ID}"\n\t\tcodename="${mfr_lower}-${codename}"\n\t\trepo="${codename}"'),
+              ('"${GITLAB_HOST}/api/v4/projects?name=${codename}&namespace_id=${SUBGRP_ID}&visibility=public" > /dev/null',
+               '"${GITLAB_HOST}/api/v4/projects?name=${codename}&namespace_id=${SUBGRP_ID}&visibility=public" > /tmp/gitlab_project_create.json; echo "GitLab project create response:"; cat /tmp/gitlab_project_create.json'),
           ]
           for old, new in reps:
               if src.count(old) != 1:
