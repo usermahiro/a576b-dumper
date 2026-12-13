@@ -17,6 +17,14 @@ on:
         type: string
         required: true
         default: 'https://drive.google.com/file/d/1lIPWCII97dKk2g4o0W2hc2qyrLIKxQPz/view?usp=sharing'
+      cache_mode:
+        description: 'dirty = reuse cached firmware download from previous run; clean = download fresh'
+        type: choice
+        required: true
+        default: 'dirty'
+        options:
+          - dirty
+          - clean
       target:
         description: 'Where to push the dump'
         type: choice
@@ -96,6 +104,42 @@ jobs:
           repository: ramabondanp/DumprX
           ref: b420cefd5c4edf2ab52e5c1f9b470be0e55897af
           path: dumprx
+
+      # Firmware cache (dumprx/input). The A576B fw.zip alone is 9.1GB,
+      # just under GitHub's 10GB-per-repo cache limit, so only the
+      # download is cached -- caching the extracted dump too would
+      # exceed the limit and evict the firmware cache. Dirty mode
+      # restores the most recent cache for this exact firmware URL;
+      # clean mode skips the restore and saves a fresh copy.
+      - name: Compute firmware cache key
+        id: cachekey
+        if: ${{ inputs.cache_mode == 'dirty' || inputs.cache_mode == 'clean' }}
+        run: |
+          hash=$(printf '%s' "${{ inputs.firmware_url }}" | md5sum | cut -d' ' -f1)
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          echo "Firmware cache hash: $hash"
+
+      - name: Restore cached firmware (dirty mode)
+        if: ${{ inputs.cache_mode == 'dirty' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: dumprx/input
+          key: fw-${{ steps.cachekey.outputs.hash }}-${{ github.run_id }}
+          restore-keys: |
+            fw-${{ steps.cachekey.outputs.hash }}-
+
+      - name: Probe cached firmware
+        id: probe
+        run: |
+          cached=$(find dumprx/input -maxdepth 1 -type f -size +100M 2>/dev/null | head -n1)
+          if [[ -n "$cached" ]]; then
+            echo "cached=true" >> "$GITHUB_OUTPUT"
+            echo "file=$cached" >> "$GITHUB_OUTPUT"
+            echo "Cached firmware found: $cached ($(du -h "$cached" | cut -f1))"
+          else
+            echo "cached=false" >> "$GITHUB_OUTPUT"
+            echo "No cached firmware, download will run."
+          fi
 
       - name: Install system dependencies
         working-directory: dumprx
@@ -270,12 +314,23 @@ jobs:
           fi
 
       - name: Extract firmware (local mode)
+        id: extract
         working-directory: dumprx
         env:
           FIRMWARE_URL: ${{ inputs.firmware_url }}
+          FW_CACHED: ${{ steps.probe.outputs.cached }}
+          FW_CACHED_FILE: ${{ steps.probe.outputs.file }}
         run: |
           chmod +x dumper.sh
-          if [[ "${FIRMWARE_URL}" == *"drive.google.com"* ]]; then
+          if [[ "$FW_CACHED" == "true" && -s "$FW_CACHED_FILE" ]]; then
+            # FW_CACHED_FILE is workspace-relative (dumprx/input/...);
+            # dumper.sh runs inside dumprx/, so resolve it absolutely.
+            cached_abs=$(realpath "${{ github.workspace }}/$FW_CACHED_FILE")
+            echo "Using cached firmware (dirty mode): $cached_abs"
+            ls -lh "$cached_abs"
+            file "$cached_abs"
+            ./dumper.sh -l "$cached_abs"
+          elif [[ "${FIRMWARE_URL}" == *"drive.google.com"* ]]; then
             # DumprX's bundled gdrive downloader (aria2c + old confirm
             # token) only fetches Drive's HTML interstitial page for
             # large files, which then fails with "No build*.prop found".
@@ -308,6 +363,13 @@ jobs:
           # Remove now-empty directories
           find /tmp/out -type d -empty -delete
           df -h /tmp/out | tail -1
+
+      - name: Save firmware cache
+        if: ${{ steps.extract.outcome == 'success' && steps.probe.outputs.cached != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: dumprx/input
+          key: fw-${{ steps.cachekey.outputs.hash }}-${{ github.run_id }}
 
       # DumprX discards the GitLab subgroup-create response (> /dev/null)
       # and then fails with a generic "Could not find subgroup" (run

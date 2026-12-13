@@ -13,6 +13,11 @@ DumprX supports works.
    so you can just run it as-is.
 3. `target`: `gitlab` (default) or `github`; `visibility`: `private`
    (default) or `public`.
+4. `cache_mode`: `dirty` (default) reuses the firmware download cached
+   from the previous run for the same link (skips re-download);
+   `clean` downloads fresh and refreshes the cache. Only the firmware
+   file is cached — it is ~9GB for A576B, near GitHub's 10GB cache
+   limit, so the extracted dump is not cached.
 
 Supported links: direct download URL, Google Drive, Mega.nz,
 MediaFire, OneDrive, AndroidFileHost. Supported files include
