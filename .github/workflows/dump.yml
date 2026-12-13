@@ -400,6 +400,8 @@ jobs:
             if [[ -n "$gid" && -n "$uid" ]]; then
               curl -s "${auth[@]}" "$api/groups/$gid/members/all/$uid" | jq -r '"  access_level=\(.access_level // .message)"' || true
             fi
+            echo "Groups this token user is a member of (membership=true):"
+            curl -s "${auth[@]}" "$api/groups?membership=true&per_page=100" | jq -r '.[] | "  \(.full_path) (id=\(.id))"' || true
           fi
 
       # DumprX discards the GitLab subgroup-create response (> /dev/null)
