@@ -119,19 +119,25 @@ jobs:
           path: work/a576b_needed_files.zip
           retention-days: 7
 
-      - name: Push full dump to dump branch
+      - name: Push full dump to dump branch (with Git LFS)
         run: |
           cd work/dump
-          # GitHub rejects files > 100MB; record and remove them before commit
-          find . -type f -size +95M | tee SKIPPED_LARGE_FILES.txt
-          find . -type f -size +95M -delete
-          # Remove broken symlinks or .git dirs if any
           find . -name ".git" -type d -exec rm -rf {} + 2>/dev/null || true
 
           git init -b dump
+          git lfs install
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+
+          # Track any file > 50MB with Git LFS
+          find . -type f -size +50M | sed 's|^\./||' | while read -r f; do
+            git lfs track "$f"
+          done
+          if [ -f .gitattributes ]; then
+            git add .gitattributes
+            git commit -m "Configure Git LFS for large files" || true
+          fi
 
           # Commit per partition to keep push chunks manageable
           for dir in odm odm_dlkm system_dlkm vendor_dlkm system_ext vendor product system; do
@@ -140,6 +146,4 @@ jobs:
               git commit -m "Dump $dir" || true
             fi
           done
-          git add SKIPPED_LARGE_FILES.txt
-          git commit -m "Add skipped large files list" || true
           git push --force origin dump
