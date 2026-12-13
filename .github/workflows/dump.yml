@@ -322,10 +322,15 @@ jobs:
           FW_CACHED_FILE: ${{ steps.probe.outputs.file }}
         run: |
           chmod +x dumper.sh
-          if [[ "$FW_CACHED" == "true" && -s "$FW_CACHED_FILE" ]]; then
-            # FW_CACHED_FILE is workspace-relative (dumprx/input/...);
-            # dumper.sh runs inside dumprx/, so resolve it absolutely.
-            cached_abs=$(realpath "${{ github.workspace }}/$FW_CACHED_FILE")
+          # FW_CACHED_FILE is workspace-relative (dumprx/input/...), but
+          # this step runs inside dumprx/, so resolve it to an absolute
+          # path BEFORE testing it -- "-s $FW_CACHED_FILE" would look
+          # under dumprx/dumprx/input/... and miss the cache.
+          cached_abs=""
+          if [[ -n "$FW_CACHED_FILE" ]]; then
+            cached_abs=$(realpath "${{ github.workspace }}/$FW_CACHED_FILE" 2>/dev/null || true)
+          fi
+          if [[ "$FW_CACHED" == "true" && -n "$cached_abs" && -s "$cached_abs" ]]; then
             echo "Using cached firmware (dirty mode): $cached_abs"
             ls -lh "$cached_abs"
             file "$cached_abs"
