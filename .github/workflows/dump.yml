@@ -275,7 +275,26 @@ jobs:
           FIRMWARE_URL: ${{ inputs.firmware_url }}
         run: |
           chmod +x dumper.sh
-          ./dumper.sh -l "${FIRMWARE_URL}"
+          if [[ "${FIRMWARE_URL}" == *"drive.google.com"* ]]; then
+            # DumprX's bundled gdrive downloader (aria2c + old confirm
+            # token) only fetches Drive's HTML interstitial page for
+            # large files, which then fails with "No build*.prop found".
+            # Download with gdown instead and hand dumper.sh the file.
+            FILE_ID=$(printf '%s' "${FIRMWARE_URL}" | sed -n 's|.*/file/d/\([^/]*\).*|\1|p')
+            [[ -n "$FILE_ID" ]] || FILE_ID=$(printf '%s' "${FIRMWARE_URL}" | sed -r 's/.*([0-9a-zA-Z_-]{33}).*/\1/')
+            [[ -n "$FILE_ID" ]] || { echo "::error::could not parse file ID from $FIRMWARE_URL"; exit 1; }
+            pip3 install --break-system-packages gdown || pip3 install gdown
+            mkdir -p input
+            gdown "$FILE_ID" -O input/fw.zip
+            ls -lh input/fw.zip
+            file input/fw.zip
+            if head -c 15 input/fw.zip | grep -qiE 'doctype|html'; then
+              echo "::error::downloaded file is an HTML page, not firmware:"; head -c 500 input/fw.zip; exit 1
+            fi
+            ./dumper.sh -l "$PWD/input/fw.zip"
+          else
+            ./dumper.sh -l "${FIRMWARE_URL}"
+          fi
 
       - name: Prune unnecessary data
         working-directory: dumprx
