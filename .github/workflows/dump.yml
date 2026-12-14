@@ -5,18 +5,18 @@ name: Dump Firmware (DumprX)
 # result to GitLab (default) or GitHub. No device-specific extraction,
 # no needed-files packing.
 #
-# The default link is the current firmware on Google Drive
-# (SM-S948B, ~22GB); replace it with any other firmware link/filehost
-# URL to dump that instead (mega.nz | mediafire | gdrive | onedrive |
-# androidfilehost | direct download link).
+# The default link is the current firmware on pixeldrain
+# (X6886 Infinix, ~9.3GB); replace it with any other firmware
+# link/filehost URL to dump that instead (mega.nz | mediafire |
+# gdrive | onedrive | androidfilehost | pixeldrain | direct link).
 on:
   workflow_dispatch:
     inputs:
       firmware_url:
-        description: 'Firmware link (default: current A576B firmware)'
+        description: 'Firmware link (default: current X6886 firmware)'
         type: string
         required: true
-        default: 'https://drive.google.com/file/d/1QCmRmIYoetU5QGeh0bzkdQt-5-0b0C4o/view?usp=drive_link'
+        default: 'https://pixeldrain.com/u/suNxG631'
       cache_mode:
         description: 'dirty = reuse cached firmware download from previous run; clean = download fresh'
         type: choice
@@ -662,6 +662,53 @@ jobs:
               echo "::error::downloaded file is an HTML page, not firmware:"; head -c 500 input/fw.zip; exit 1
             fi
             ./dumper.sh -l "$PWD/input/fw.zip"
+          elif [[ "${FIRMWARE_URL}" == *"pixeldrain.com"* ]]; then
+            # Pixeldrain pages (/u/<id>) are HTML; the binary lives at
+            # /api/file/<id>. Rewriting here also keeps the .zip name
+            # known ("fw.zip") for DumprX's type detection, since the
+            # API URL has no extension. Range requests work (206), so
+            # a partial download resumes instead of restarting 9GB.
+            PD_ID=$(printf '%s' "${FIRMWARE_URL}" | sed -n -E 's|.*pixeldrain\.com/(u|api/file)/([A-Za-z0-9]+).*|\2|p')
+            [[ -n "$PD_ID" ]] || { echo "::error::could not parse pixeldrain file id from $FIRMWARE_URL"; exit 1; }
+            mkdir -p input
+            info=$(curl -fsS "https://pixeldrain.com/api/file/${PD_ID}/info" || true)
+            if [[ -n "$info" ]]; then
+              echo "$info" | jq -r '"Pixeldrain: \(.name) (\(.size) bytes, can_download=\(.can_download))"' || true
+              [[ "$(echo "$info" | jq -r '.can_download')" != "true" ]] && { echo "::error::pixeldrain says this file cannot be downloaded (removed/blocked/expired)"; exit 1; }
+              expect=$(echo "$info" | jq -r '.size // 0')
+            else
+              echo "::warning::pixeldrain /info unavailable; downloading blind"
+              expect=0
+            fi
+            ok=0
+            for attempt in 1 2 3 4; do
+              echo "pixeldrain attempt $attempt/4..."
+              # -C - resumes; --retry handles transient 5xx/timeouts.
+              if curl -fL --retry 3 --retry-delay 10 --retry-all-errors -C - \
+                   -o input/fw.zip "https://pixeldrain.com/api/file/${PD_ID}"; then ok=1; break; fi
+              rc=$?
+              if [[ $rc -eq 33 ]]; then
+                echo "Server did not honour the resume range; restarting the file."
+                rm -f input/fw.zip
+              fi
+              sleep $((attempt * 20))
+            done
+            [[ $ok -eq 1 ]] || { echo "::error::pixeldrain download failed after 4 attempts"; exit 1; }
+            got=$(stat -c%s input/fw.zip)
+            echo "Downloaded $got bytes (expected ${expect:-unknown})"
+            if [[ "${expect:-0}" != "0" && "$got" != "$expect" ]]; then
+              echo "::error::size mismatch: got $got, expected $expect (re-run to resume)"
+              exit 1
+            fi
+            file input/fw.zip
+            if head -c 15 input/fw.zip | grep -qiE 'doctype|html'; then
+              echo "::error::downloaded file is an HTML page, not firmware:"; head -c 500 input/fw.zip; exit 1
+            fi
+            df -h / | tail -1
+            ./dumper.sh -l "$PWD/input/fw.zip"
+          elif [[ "${FIRMWARE_URL}" == *"gofile.io"* ]]; then
+            echo "::error::GoFile links are not supported by this workflow. GoFile now gates /contents behind a rotating website-token (error-notPremium) and blocks many datacenter IPs, so a reliable download is not possible. Host the same file on Google Drive (Anyone with the link), pixeldrain, MediaFire, Mega, or any direct URL and use that link."
+            exit 1
           else
             ./dumper.sh -l "${FIRMWARE_URL}"
           fi

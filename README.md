@@ -9,7 +9,8 @@ DumprX supports works.
 
 1. Go to **Actions → Dump Firmware (DumprX) → Run workflow**.
 2. `firmware_url`: paste the firmware link. Default is the current
-   firmware (`https://drive.google.com/file/d/1QCmRmIYoetU5QGeh0bzkdQt-5-0b0C4o/view?usp=drive_link` — a Drive copy of the SM-S948B firmware, normal Drive page link with the ⋮ three-dot menu),
+   firmware (`https://pixeldrain.com/u/suNxG631` — X6886 Infinix
+   `X6886-16.3.0.165SP05(OP006PF001AZ)-recovery-ab.zip`, ~9.3GB),
    so you can just run it as-is.
 3. `target`: `gitlab` (default) or `github`; `visibility`: `private`
    (default) or `public`.
@@ -17,11 +18,13 @@ DumprX supports works.
    from the previous run for the same link (skips re-download);
    `clean` downloads fresh and refreshes the cache. Only the firmware
    file is cached, and only if it fits GitHub's ~10GB cache limit —
-   the default firmware is ~22GB, so it is **never cached** and every
-   run re-downloads it (the extracted dump is not cached either).
+   the default 9.3GB firmware does fit, so `dirty` really skips the
+   download; the 22GB SM-S948B one does not.
 
-Supported links: direct download URL, Google Drive, Mega.nz,
-MediaFire, OneDrive, AndroidFileHost. Supported files include
+Supported links: direct download URL, Google Drive, pixeldrain,
+Mega.nz, MediaFire, OneDrive, AndroidFileHost. GoFile is **not**
+supported (its API now requires a rotating website-token and blocks
+datacenter IPs). Supported files include
 `*.zip *.rar *.7z *.tar* *.tar.md5 *.ozip *.ofp *.ops *.kdz`,
 `payload.bin`, `super.img`, `system.new.dat*`, `*.pac`, etc. (full
 list in the DumprX README).
