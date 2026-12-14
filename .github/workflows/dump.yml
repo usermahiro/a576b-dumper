@@ -668,7 +668,7 @@ jobs:
             # known ("fw.zip") for DumprX's type detection, since the
             # API URL has no extension. Range requests work (206), so
             # a partial download resumes instead of restarting 9GB.
-            PD_ID=$(printf '%s' "${FIRMWARE_URL}" | sed -n -E 's|.*pixeldrain\.com/(u|api/file)/([A-Za-z0-9]+).*|\2|p')
+            PD_ID=$(printf '%s' "${FIRMWARE_URL}" | sed -n -E 's#.*/(u|api/file)/([A-Za-z0-9]+).*#\2#p')
             [[ -n "$PD_ID" ]] || { echo "::error::could not parse pixeldrain file id from $FIRMWARE_URL"; exit 1; }
             mkdir -p input
             info=$(curl -fsS "https://pixeldrain.com/api/file/${PD_ID}/info" || true)
@@ -684,9 +684,14 @@ jobs:
             for attempt in 1 2 3 4; do
               echo "pixeldrain attempt $attempt/4..."
               # -C - resumes; --retry handles transient 5xx/timeouts.
-              if curl -fL --retry 3 --retry-delay 10 --retry-all-errors -C - \
-                   -o input/fw.zip "https://pixeldrain.com/api/file/${PD_ID}"; then ok=1; break; fi
+              # Capture rc from `set +e` rather than `$?` after an if,
+              # because an if without else always exits 0.
+              set +e
+              curl -fL --retry 3 --retry-delay 10 --retry-all-errors -C - \
+                   -o input/fw.zip "https://pixeldrain.com/api/file/${PD_ID}"
               rc=$?
+              set -e
+              if [[ $rc -eq 0 ]]; then ok=1; break; fi
               if [[ $rc -eq 33 ]]; then
                 echo "Server did not honour the resume range; restarting the file."
                 rm -f input/fw.zip
