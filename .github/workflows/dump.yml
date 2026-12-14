@@ -151,7 +151,7 @@ jobs:
             unace unrar zip unzip p7zip-full p7zip-rar sharutils rar \
             uudeview mpack arj cabextract device-tree-compiler liblzma-dev \
             python3-pip brotli liblz4-tool axel gawk aria2 detox cpio \
-            rename liblz4-dev jq git-lfs rsync file libarchive-tools
+            rename liblz4-dev jq git-lfs rsync file libarchive-tools zstd
 
       - name: Install uv
         working-directory: dumprx
@@ -334,6 +334,62 @@ jobs:
         run: |
           chmod +x dumper.sh
           set -o pipefail
+          # Some vendors (Infinix/X6886 here) ship the partition images
+          # zstd-compressed inside the zip: system.img.zst,
+          # vendor.img.zst, product.img.zst, odm.img.zst,
+          # system_ext.img.zst, tr_*.img.zst, ... DumprX only looks
+          # for plain *.img, so it unzips, finds no build*.prop and
+          # cancels with "pushing cancelled". Unzip + decompress
+          # ourselves and hand DumprX the prepared folder instead.
+          dump_firmware_zip() {
+            local zip="$1" dir=/tmp/fw_extract
+            if ! command -v zstd >/dev/null; then
+              echo "::error::zstd not installed"
+              exit 1
+            fi
+            if unzip -l "$zip" 2>/dev/null | grep -qE '\.img\.zst$'; then
+              echo "Zip contains .img.zst partitions: extracting..."
+              rm -rf "$dir"; mkdir -p "$dir"
+              unzip -q "$zip" -d "$dir"
+              # Free the 9GB+ zip before decompression: DumprX needs
+              # room to copy the folder into its work dir and extract
+              # /tmp/out, and re-downloading takes only ~25s.
+              rm -f "$zip"
+              local n
+              n=$(find "$dir" -type f -name '*.img.zst' | wc -l)
+              echo "Decompressing $n .img.zst file(s) in parallel..."
+              # Plain window first (low memory, parallel). Large-window
+              # frames fail; retry only the leftovers sequentially with
+              # --long=31 so we never run nproc decoders at 2GB each.
+              find "$dir" -type f -name '*.img.zst' -print0 \
+                | xargs -0 -r -n1 -P "$(nproc)" zstd -d --rm -q || true
+              local left
+              left=$(find "$dir" -type f -name '*.img.zst' | wc -l)
+              if [[ "$left" -gt 0 ]]; then
+                echo "Retrying $left leftover(s) with --long=31..."
+                find "$dir" -type f -name '*.img.zst' -print0 \
+                  | xargs -0 -r -n1 zstd -d --rm -q --long=31
+              fi
+              if find "$dir" -type f -name '*.img.zst' | grep -q .; then
+                echo "::error::zstd decompression failed for:"
+                find "$dir" -type f -name '*.img.zst'
+                exit 1
+              fi
+              # DumprX's directory check only looks at files directly in
+              # the folder it is given (maxdepth 1) for system.img, so
+              # pass the directory that holds the partitions. (Here they
+              # are at the zip root; firmware/ holds bootloaders.)
+              local pass_dir="$dir" sys
+              sys=$(find "$dir" -maxdepth 3 -type f -name 'system.img' -print -quit)
+              [[ -n "$sys" ]] && pass_dir=$(dirname "$sys")
+              df -h / | tail -1
+              echo "Handing DumprX: $pass_dir"
+              ls -lh "$pass_dir" | head -n 40
+              ./dumper.sh -l "$pass_dir"
+            else
+              ./dumper.sh -l "$zip"
+            fi
+          }
           # FW_CACHED_FILE is workspace-relative (dumprx/input/...), but
           # this step runs inside dumprx/, so resolve it to an absolute
           # path BEFORE testing it -- "-s $FW_CACHED_FILE" would look
@@ -346,7 +402,7 @@ jobs:
             echo "Using cached firmware (dirty mode): $cached_abs"
             ls -lh "$cached_abs"
             file "$cached_abs"
-            ./dumper.sh -l "$cached_abs"
+            dump_firmware_zip "$cached_abs"
           elif [[ "${FIRMWARE_URL}" == *"drive.google.com"* || "${FIRMWARE_URL}" == *"drive.usercontent.google.com"* ]]; then
             # DumprX's bundled gdrive downloader (aria2c + old confirm
             # token) only fetches Drive's HTML interstitial page for
@@ -661,7 +717,7 @@ jobs:
             if head -c 15 input/fw.zip | grep -qiE 'doctype|html'; then
               echo "::error::downloaded file is an HTML page, not firmware:"; head -c 500 input/fw.zip; exit 1
             fi
-            ./dumper.sh -l "$PWD/input/fw.zip"
+            dump_firmware_zip "$PWD/input/fw.zip"
           elif [[ "${FIRMWARE_URL}" == *"pixeldrain.com"* ]]; then
             # Pixeldrain pages (/u/<id>) are HTML; the binary lives at
             # /api/file/<id>. Rewriting here also keeps the .zip name
@@ -710,7 +766,7 @@ jobs:
               echo "::error::downloaded file is an HTML page, not firmware:"; head -c 500 input/fw.zip; exit 1
             fi
             df -h / | tail -1
-            ./dumper.sh -l "$PWD/input/fw.zip"
+            dump_firmware_zip "$PWD/input/fw.zip"
           elif [[ "${FIRMWARE_URL}" == *"gofile.io"* ]]; then
             echo "::error::GoFile links are not supported by this workflow. GoFile now gates /contents behind a rotating website-token (error-notPremium) and blocks many datacenter IPs, so a reliable download is not possible. Host the same file on Google Drive (Anyone with the link), pixeldrain, MediaFire, Mega, or any direct URL and use that link."
             exit 1
